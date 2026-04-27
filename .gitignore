@@ -27,3 +27,5 @@ build/
 *.synctex.gz
 *.fdb_latexmk
 *.fls
+# Overleaf packaging artifacts
+reports/*.zip
