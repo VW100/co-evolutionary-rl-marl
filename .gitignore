@@ -1,0 +1,29 @@
+.claude/
+RL_research_chat_export.txt
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+experiments/
+wandb/
+runs/
+.pytest_cache/
+.ipynb_checkpoints/
+*.egg-info/
+dist/
+build/
+.DS_Store
+.vscode/
+.idea/
+# keep empty experiments/ subdir structure
+!experiments/.gitkeep
+# LaTeX build artifacts
+*.aux
+*.log
+*.toc
+*.out
+*.synctex.gz
+*.fdb_latexmk
+*.fls

@@ -1,0 +1,10 @@
+Title  
+Learning more about Reinforcement Learning
+
+Description  
+The honours project builds directly on the co-evolutionary reinforcement learning systems developed during the independent study. Its primary goal is to achieve a deeper theoretical and experimental understanding of reinforcement learning in interacting and non-stationary environments, where the environment changes because multiple agents are learning at the same time.
+ 
+Initial Objectives
+1  	Use the co-evolutionary reinforcement learning systems developed as part of the independent study to deepen theoretical understanding of reinforcement learning objectives, including reward maximization, reward minimization, and learning under non-stationary and interacting environments.
+2  	Analyse and formalize the co-evolution mechanisms implemented in the independent study—such as agent–opponent co-evolution and adaptive reward functions.
+3  	Evaluate how co-evolutionary dynamics affect the behaviour of reinforcement learning algorithms (DDPG, TD3, SAC, PPO) in terms of stability, convergence, robustness, and learning efficiency, using the experimental results obtained from the independent study.

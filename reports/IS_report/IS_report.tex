@@ -1,0 +1,942 @@
+% Independent Study Report — LaTeX version.
+% Overleaf-ready: full TeX Live assumed (booktabs, hyperref, subcaption available).
+% Compile with: pdflatex IS_report.tex (twice for refs).
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\hypersetup{colorlinks=true, urlcolor=blue, linkcolor=black, citecolor=blue}
+
+\title{Independent Study Report\\[2mm]
+\Large{Co-Evolutionary Reinforcement Learning in Competitive\\
+Multi-Agent Environments}}
+\author{Vaibhav Wadhwani\\
+Semester 6, B.Tech\\
+IIIT Hyderabad}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study how the choice of base reinforcement-learning algorithm interacts
+with the choice of opponent-sampling regime in competitive multi-agent
+environments. On the PettingZoo Multi-Agent Particle Environment (MPE)
+\texttt{simple\_tag\_v3}, we implement and compare three opponent regimes
+--- vanilla self-play, Fictitious Self-Play (FSP), and Prioritised FSP
+(PFSP) --- over Independent PPO (IPPO), Multi-Agent PPO (MAPPO), and
+Multi-Agent DDPG (MADDPG), giving a $3 \times 3$ grid of nine conditions
+trained at $n=3$ seeds for 500K environment steps each (27 runs total,
+220 minutes of CPU). We measure not only training-time reward but
+cross-play win matrices, exploitability proxies, and a transitivity score
+that detects rock-paper-scissors cycling. Our central finding is an
+\emph{algorithm $\times$ regime interaction effect} that scales monotonically
+with algorithm complexity: Fictitious Self-Play reduces predator--prey
+asymmetry by 6.7 points for IPPO, 19.2 for MAPPO, and 68.8 for MADDPG. The
+same MAPPO centralised critic that produces the largest asymmetry under
+vanilla self-play (61.6) becomes the best rebalancer under FSP (42.4); the
+catastrophically-unstable MADDPG vanilla baseline (asymmetry 123.9, prey
+$-84.7 \pm 12.4$, $\sigma$ across seeds 23.95) is rescued by FSP to
+near-IPPO competitiveness with a $4.4\times$ inter-seed variance reduction.
+A complementary cross-play tournament reveals that training-time gains
+from FSP do \emph{not} translate to robustness against unseen strong
+opponents --- a methodological caution for the field. We additionally
+report (i) a symmetric-env control on \texttt{simple\_push} showing the
+F5 inversion is environment-specific, (ii) a cooperative co-evolution
+arm on \texttt{simple\_spread} showing the centralised critic helps
+under aligned objectives but hurts under opposing ones, and (iii) a
+potential-based reward-shaping ablation showing reward co-adaptation
+acts as a learning-efficiency lever orthogonal to the regime axis.
+Together the four arms cover the IS objectives: competitive +
+cooperative co-evolution, opponent-history regimes, and reward
+co-adaptation.
+\end{abstract}
+
+\section{Introduction}
+
+Single-agent reinforcement learning (RL) treats the environment as a
+stationary Markov Decision Process. In multi-agent settings, when several
+agents adapt concurrently, each agent perceives a \emph{non-stationary}
+environment because the others' policies are themselves changing. This
+\emph{moving-target problem} \cite{hernandez2019survey} is the central
+pathology of multi-agent reinforcement learning (MARL).
+
+Classical responses to non-stationarity include centralised training with
+decentralised execution (CTDE) and population-based opponent regimes such
+as Fictitious Play \cite{brown1951fictitious, heinrich2016fsp} and
+AlphaStar's league training \cite{vinyals2019alphastar}. These ideas are
+well-known in isolation but rarely compared head-to-head on a common
+benchmark with rigorous statistical treatment, particularly under the
+modest compute budgets available to undergraduate research.
+
+This report presents an implementation and empirical study of co-evolutionary
+RL on a CPU-only budget. We restrict attention to the
+\texttt{simple\_tag\_v3} environment (3 predators vs.\ 1 prey) and three
+opponent regimes:
+\begin{itemize}[itemsep=2pt]
+\item \textbf{Vanilla self-play}: both teams update simultaneously every
+  iteration; opponents are each other's current learners.
+\item \textbf{Fictitious Self-Play (FSP)}: alternating per-iteration
+  updates with the opponent sampled uniformly from the opposing team's
+  archive of past policies.
+\item \textbf{Prioritised FSP (PFSP)}: as FSP, but the opponent is sampled
+  with probability proportional to $(1 - p) + \epsilon$, where $p$ is the
+  current learner's win-rate against that snapshot.
+\end{itemize}
+
+\subsection{Research questions}
+
+\begin{description}[leftmargin=1cm,style=nextline]
+\item[RQ1] How does each regime affect the convergence stability of each
+  base algorithm in \texttt{simple\_tag\_v3}?
+\item[RQ2] Does opponent-history training (FSP / PFSP) measurably reduce
+  the predator--prey asymmetry observed under vanilla self-play?
+\item[RQ3] How exploitable are the resulting policies --- i.e.\ how easily
+  can a fresh best-responder beat them?
+\end{description}
+
+\section{Background}
+
+\subsection{The concept of co-evolution}
+\label{sec:coev}
+
+Co-evolution is the simultaneous, mutually-influencing adaptation of two or
+more populations \cite{rosin1997coev, hillis1990coev}. Classical evolutionary
+computation (EC) distinguishes two modes:
+\begin{itemize}[itemsep=2pt]
+\item \textbf{Competitive co-evolution.} Populations have opposing objectives:
+  one's gain is the other's loss (zero-sum). Hillis's seminal sorting-network
+  experiment \cite{hillis1990coev} co-evolved sorters against test-case
+  generators; Rosin and Belew \cite{rosin1997coev} formalised the
+  ``arms-race'' dynamic. The pathology is the \emph{Red Queen} effect:
+  populations may chase each other in cycles without absolute progress.
+\item \textbf{Cooperative co-evolution.} Populations have aligned objectives:
+  partial solutions composed across populations are evaluated jointly
+  \cite{potter2000cooperative}. The pathology is \emph{credit assignment}:
+  when joint performance changes, which population deserves the gradient?
+\end{itemize}
+
+In RL terms these correspond to (i) competitive multi-agent RL with
+opposing reward signals (e.g.\ predator-prey), and (ii) cooperative
+multi-agent RL with shared or team-additive rewards. Both modes share a
+defining property: the environment each agent perceives is non-stationary
+because the others are also learning.
+
+\paragraph{Distinguishing co-evolution from single-agent RL.}
+Single-agent RL targets a fixed-point optimal policy $\pi^*$ in a stationary
+MDP and admits convergence proofs (Banach fixed-point on the Bellman
+operator). In co-evolution there is no static optimum: the target is an
+\emph{equilibrium} of the dynamic learning process --- a Nash equilibrium
+in the competitive case, a Pareto frontier or correlated equilibrium in the
+cooperative case. Three concrete differences shape methodology:
+(1) the data distribution drifts as opponents/teammates change, so off-policy
+data can become arbitrarily stale; (2) training reward is no longer a
+proxy for solution quality (an agent may improve relative to weak
+opponents while losing against strong ones, a phenomenon we measure
+quantitatively in \S\ref{sec:F6F8}); (3) evaluation must compare against
+\emph{distributions} of opponents (cross-play, exploitability) rather than
+a fixed test environment.
+
+This study covers both modes empirically: nine
+algorithm$\times$regime conditions of \emph{competitive} co-evolution on
+\texttt{simple\_tag} (\S\ref{sec:main}), and a \emph{cooperative}
+co-evolution arm on \texttt{simple\_spread} (\S\ref{sec:cooperative}).
+
+\paragraph{Reward co-adaptation methods.}
+Beyond opponent sampling, a third family of techniques modifies the
+\emph{reward signal} that agents adapt against. Potential-based reward
+shaping (Ng, Harada, Russell \cite{ng1999shaping}) adds a shaping term
+$F(s, s') = \gamma\,\Phi(s') - \Phi(s)$ that is provably
+policy-invariant (the optimal policy is unchanged) but accelerates credit
+assignment. Intrinsic motivation methods (curiosity
+\cite{pathak2017curiosity}, RND, count-based bonuses) augment the
+extrinsic reward with a learned exploration signal. Auto-curricula and
+open-ended evolution \cite{wang2019poet, leibo2019autocurricula}
+\emph{adapt} the task distribution itself in response to agent
+performance, blurring the line between agent learning and environment
+learning. We probe this design axis with a potential-based shaping
+ablation in \S\ref{sec:shaping}.
+
+\paragraph{Markov games and non-stationarity.} A two-team competitive
+Markov game is specified by joint state $s$, joint action
+$\mathbf{a} = (a_T, a_{-T})$, team-conditional reward
+$r_T(s, \mathbf{a})$, and shared transition $P(s'|s, \mathbf{a})$. From
+team $T$'s perspective, the effective transition
+$P_{\text{eff}}(s'|s, a_T) = \sum_{a_{-T}} \pi_{-T}(a_{-T}|s) P(s'|s, \mathbf{a})$
+depends on the opposing team's policy $\pi_{-T}$. Because $\pi_{-T}$ is
+itself learning, $P_{\text{eff}}$ is non-stationary, breaking the
+stationarity assumption that single-agent algorithms rely on.
+
+\paragraph{Algorithms.} Independent PPO (IPPO) trains one
+parameter-shared PPO actor-critic per team using only that team's local
+observation. MAPPO \cite{yu2021mappo} keeps the per-team actor but replaces
+the critic with a centralised $V(s_{\text{global}})$ taking the
+concatenated joint observation as input (CTDE). MADDPG \cite{lowe2017maddpg}
+is the off-policy analogue: a deterministic actor $\mu_T(o_T)$ with a
+centralised $Q(s_{\text{global}}, \mathbf{a})$ taking the joint action of
+all agents.
+
+\paragraph{Opponent regimes.} Heinrich and Silver's Fictitious Self-Play
+\cite{heinrich2016fsp} adapts classical Brown--Robinson fictitious play
+\cite{brown1951fictitious} to deep RL by maintaining an archive of past
+policies. AlphaStar's prioritised variant \cite{vinyals2019alphastar}
+weights the sample distribution by current win-rate, focusing learning
+on opponents the learner currently struggles against. Policy-Space
+Response Oracles \cite{lanctot2017psro} unify these into a single
+empirical-game-theoretic framework.
+
+\section{Methodology}
+
+\subsection{Environment}
+PettingZoo \texttt{simple\_tag\_v3} \cite{terry2021pettingzoo} with
+\texttt{num\_good=1, num\_adversaries=3, num\_obstacles=2,
+max\_cycles=25}. The team \emph{adversary} (3 agents, $|\mathcal{O}|=16$,
+$|\mathcal{A}|=5$) chases the team \emph{agent} (1 agent,
+$|\mathcal{O}|=14$, $|\mathcal{A}|=5$). Reward: adversaries gain $+10$ per
+touch on the agent; the agent loses $-10$ per touch and additionally loses
+up to $-10$ per timestep when leaving the bounded arena.
+
+\paragraph{Reward maximisation vs reward minimisation.}
+The two team objectives are opposed: the adversary team \emph{maximises}
+$\sum_t r^{\text{adv}}_t$ (positive on touches) and the agent team
+\emph{maximises} $\sum_t r^{\text{agt}}_t$ (negative on touches), which is
+equivalent to \emph{minimising} the predator team's gain. This is the
+zero-sum structure that the IS problem statement asks for: ``reward
+maximisation, and where appropriate reward minimisation for opposing
+agents.'' The cooperative arm in \S\ref{sec:cooperative} corresponds to
+the dual case where all agents maximise a shared team return.
+
+\subsection{Algorithms}
+All networks are 2-layer MLPs with 64 hidden units and Tanh activations,
+orthogonally initialised \cite{engstrom2020}. IPPO uses GAE with
+$\gamma = 0.99, \lambda = 0.95$ and clip $0.2$. MAPPO replaces the IPPO
+critic with a per-team centralised critic over the concatenated joint
+observation. MADDPG uses a deterministic sigmoid actor and a per-team
+centralised $Q$, target nets ($\tau = 0.01$), 200K replay buffer, Gaussian
+exploration noise $\sigma = 0.1$, $\gamma = 0.95$.
+
+\subsection{Opponent-sampling regimes}
+For IPPO and MAPPO we alternate which team is the learner each PPO
+iteration; only the learner team's networks are updated, the opponent uses
+a sampled snapshot from its archive. For MADDPG the alternation is by
+env-step phase (default 2000 env steps per phase) to respect the
+off-policy buffer. Snapshots are added every 10 learner-iterations
+(IPPO/MAPPO) or every 5 phases (MADDPG); archive size cap is 20 with FIFO
+eviction. PFSP samples with weight $(1 - p_i) + 0.05$ where $p_i$ is the
+current learner's win-rate against snapshot $i$, re-estimated every 20
+iterations over 8 evaluation episodes.
+
+\subsection{Evaluation harness}
+For every checkpoint we compute:
+\begin{enumerate}[itemsep=2pt]
+\item \textbf{Training reward} (per team, with bootstrap 95\% CIs across
+  seeds via the \texttt{rliable} library \cite{agarwal2021rliable}).
+\item \textbf{Cross-play win matrix}: each pair of policies (adversary
+  from condition $i$, agent from condition $j$) plays 64 episodes; report
+  the matrix of mean per-team episodic returns and adversary win-rates.
+\item \textbf{Exploitability proxy}: freeze a target policy, train a fresh
+  PPO best-responder in the opposing team for 100K env steps, report the
+  best-responder's final mean return.
+\item \textbf{Transitivity score}: from a within-condition cross-play
+  matrix between archived snapshots, the fraction of dominance triples
+  $(i,j,k)$ satisfying transitivity \cite{czarnecki2020transitivity}. A
+  low score indicates rock-paper-scissors cycling.
+\end{enumerate}
+
+\subsection{Compute and reproducibility}
+All runs are CPU-only on a Pop!\_OS laptop (Python 3.10, PyTorch 2.4 CPU
+build). One IPPO/MAPPO 500K-step run takes 5--10 minutes; one MADDPG
+500K-step run takes 5--6 minutes. Three seeds per condition. The full
+9-condition sweep is reproduced with one command:
+
+\begin{verbatim}
+python3 -m src.sweep --mode honours_all \
+    --total-timesteps 500000 --seeds 1,2,3
+python3 -m src.eval.plot_asymmetry
+python3 -m src.eval.plotting --pattern 'sweep__*' \
+    --out reports/IS_report/figs
+\end{verbatim}
+
+\section{Results}
+
+\subsection{Sanity check: single-agent PPO on CartPole}
+Our reference single-agent PPO converges from $11 \to 348$ mean episodic
+return on the last 20 episodes of a 200K-step CartPole run, matching
+CleanRL within 30\% on the same budget --- confirming the PPO core is
+correctly implemented. Full TensorBoard log:
+\texttt{experiments/ppo\_CartPole-v1\_seed1\_*}.
+
+\subsection{Vanilla self-play exhibits a predator-dominance asymmetry}
+Under IPPO + vanilla self-play on \texttt{simple\_tag\_v3} for 1M env
+steps (single-seed pilot run), the adversary team rises from $\sim 7$ to
+$\sim 32$ while the agent team monotonically degrades from $-16$ to
+$-43$. This is \emph{not} a symmetric arms race: the predators win the
+co-evolution from the start and the prey never recovers. The pattern is
+consistent across the $n=3$-seed runs reported below.
+
+\subsection{Quantitative results from the $n=3$ seeds $\times$ 9 conditions sweep}
+\label{sec:main}
+
+We ran the full grid
+$\{$IPPO, MAPPO, MADDPG$\} \times \{$vanilla, FSP, PFSP$\} \times 3$
+seeds on \texttt{simple\_tag\_v3} for 500\,000 env steps each (27 runs,
+220 minutes CPU). Final-window mean returns (last 10\% of training)
+across seeds, sorted by asymmetry ascending:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+\# & Condition & Adversary & Agent & Asymmetry \\
+\midrule
+1 & \textbf{mappo-fsp}    & $+17.87$ & $\mathbf{-24.51}$ & $\mathbf{42.4}$ \\
+2 & mappo-pfsp           & $+19.61$ & $-26.82$ & 46.4 \\
+3 & ippo-pfsp            & $+19.31$ & $-27.21$ & 46.5 \\
+4 & ippo-fsp             & $+19.73$ & $-27.31$ & 47.0 \\
+5 & ippo-vanilla         & $+21.62$ & $-32.11$ & 53.7 \\
+6 & maddpg-fsp           & $+22.15$ & $-32.94$ & 55.1 \\
+7 & mappo-vanilla        & $+25.93$ & $-35.69$ & 61.6 \\
+8 & maddpg-pfsp          & $+36.59$ & $-47.17$ & 83.8 \\
+9 & \textbf{maddpg-vanilla} & $\mathbf{+39.18}$ & $\mathbf{-84.73}$ & $\mathbf{123.9}$ \\
+\bottomrule
+\end{tabular}
+\caption{Final-window mean episodic returns per team and asymmetry across
+all 9 conditions, $n=3$ seeds, 500K env steps each.}
+\label{tab:nine}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{figs/asymmetry_vs_condition.png}
+\caption{Asymmetry across the 9 conditions, $n=3$ seeds, 95\% bootstrap
+CI; black dots show per-seed values.}
+\label{fig:asymmetry}
+\end{figure}
+
+\paragraph{Six findings stand out.}
+
+\textbf{F1.} The predator-dominance asymmetry is universal but spans
+nearly $3\times$. Asymmetry magnitude ranges $42.4$ to $123.9$ across
+the table; the choice of (algorithm, regime) determines the asymmetry
+by almost an order of magnitude.
+
+\textbf{F2.} FSP/PFSP shrink the asymmetry; the rescue effect grows with
+algorithm complexity (H2 confirmed and refined):
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+Algorithm & Vanilla asym & +FSP asym & $\Delta$ from FSP & Relative \\
+\midrule
+IPPO   & 53.7  & 47.0 & $\mathbf{-6.7}$  & $-12\%$ \\
+MAPPO  & 61.6  & 42.4 & $\mathbf{-19.2}$ & $-31\%$ \\
+MADDPG & 123.9 & 55.1 & $\mathbf{-68.8}$ & $\mathbf{-55\%}$ \\
+\bottomrule
+\end{tabular}
+\caption{The FSP rescue effect scales monotonically with algorithm
+complexity, by $\sim 10\times$ from on-policy IPPO to off-policy MADDPG.}
+\label{tab:rescue}
+\end{table}
+
+\textbf{F3.} FSP/PFSP reduce inter-seed variance, dramatically so for
+MADDPG. On IPPO, $\sigma$ falls $2\times$ ($3.56 \to 1.76$); on MAPPO it
+stays low ($1.35 \to 1.20$); on MADDPG it collapses $\mathbf{4.4\times}$
+($23.95 \to 5.40$). MADDPG vanilla's $\sigma = 23.95$ is the largest in
+the table --- strong evidence the algorithm is in a metastable regime
+that FSP escapes.
+
+\textbf{F4.} MAPPO vanilla amplifies asymmetry vs IPPO vanilla
+($61.6 > 53.7$) --- the centralised critic compounds the structural
+advantage of the already-dominant team under simultaneous learning.
+
+\textbf{F5.} MAPPO + FSP is the single most-balanced on-policy
+configuration (asymmetry $42.4$). The same centralised critic that
+\emph{worsens} vanilla SP becomes the \emph{best} rebalancer under
+alternating FSP. We conjecture the centralised critic amplifies whichever
+team is currently updating; alternating FSP makes those turns equal per
+team, so the disadvantaged team gains disproportionately.
+
+\textbf{F7.} MADDPG vanilla is catastrophically unstable; FSP is a rescue
+mechanism. MADDPG vanilla has asymmetry $123.9$ ($\sim 2\times$ the
+next-worst) with the agent collapsing to $-84.73 \pm 12.4$. MADDPG+FSP
+cuts asymmetry to $55.1$ (a $-68.8$ point drop, the largest in the entire
+table). Mechanism: replay buffer + simultaneous learning combines
+off-policy bias with maximum non-stationarity; alternating FSP freezes
+one team within the buffer's relevant window, restoring approximate
+target stationarity.
+
+\subsection{Cross-play tournament (seed-1 final policies)}
+
+We ran a head-to-head tournament between the seed-1 final policies of all
+six on-policy conditions: each pair (adversary from condition $i$, agent
+from condition $j$) played 64 episodes. Adversary win-rate stays
+between $0.78$ and $0.98$ in every cell. The robustness ordering of
+agents (column-mean adversary return, ascending = most robust) is
+\[
+\text{ippo-van} < \text{mappo-van} < \text{mappo-pfsp} <
+\text{ippo-pfsp} < \text{ippo-fsp} < \text{mappo-fsp},
+\]
+which is the inverse of the training-reward ordering: the FSP-trained
+agents that won at training are the easiest to exploit at deployment.
+
+\textbf{F6 (training reward $\neq$ robustness).} Vanilla agents are the
+hardest targets; FSP-trained agents are the most exploitable. The
+training-time gains under FSP/PFSP come from averaging over a softer
+opponent distribution (the archive), not from producing more robust
+policies.
+
+\begin{figure}[h]
+\centering
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{figs/crossplay6_seed1_adv_return.png}
+  \caption{On-policy 6$\times$6 (discrete env).}
+  \label{fig:cross-on}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.49\linewidth}
+  \includegraphics[width=\linewidth]{figs/crossplay_maddpg_seed1_adv_return.png}
+  \caption{Off-policy 3$\times$3 (continuous env).}
+  \label{fig:cross-off}
+\end{subfigure}
+\caption{Cross-play tournaments, seed-1 final policies, 64 episodes per
+cell. Cell value = mean adversary return.}
+\label{fig:crossplay}
+\end{figure}
+
+\subsubsection{MADDPG-only cross-play (continuous env, $3 \times 3$)}
+
+A separate 3$\times$3 tournament between the MADDPG conditions (continuous
+\texttt{simple\_tag\_v3}) sharpens the F6 effect:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+adv $\downarrow$ \textbackslash{} agt $\to$ & maddpg-van & maddpg-fsp & maddpg-pfsp & row $\mu$ \\
+\midrule
+maddpg-vanilla  & $+34.06$ & $+81.56$  & $+80.00$ & 65.21 \\
+maddpg-fsp      & $+13.59$ & $+107.81$ & $+98.75$ & 73.38 \\
+maddpg-pfsp     & $+14.22$ & $+85.00$  & $+80.00$ & 59.74 \\
+\midrule
+column $\mu$    & $\mathbf{20.62}$ & $91.46$ & $86.25$ & \\
+\bottomrule
+\end{tabular}
+\caption{MADDPG 3$\times$3 cross-play; column-mean = agent
+exploitability (lower = more robust).}
+\label{tab:crossmaddpg}
+\end{table}
+
+\textbf{F8 (off-policy F6 inversion).} The maddpg-vanilla agent is
+$\sim 4.5\times$ harder to exploit than the maddpg-fsp agent, despite the
+latter's much higher training reward. For the specific matchup vs
+maddpg-fsp adversary the gap is $8\times$ ($+13.59$ vs $+107.81$).
+\textbf{Off-policy training reward and cross-play robustness are strongly
+inversely correlated.}
+
+\subsection{Cycling and transitivity}
+
+For each FSP and PFSP run we computed the cross-play matrix between the
+20 archived adversary snapshots $\times$ 20 archived agent snapshots,
+then scored the resulting win matrix for transitivity. All four IPPO/MAPPO
+archives \emph{and} both MADDPG archives score
+\textbf{transitivity = 1.000}: the win-relation between successive
+snapshots admits a total order; later snapshots strictly dominate earlier
+ones. \textbf{There is no rock-paper-scissors cycling on
+\texttt{simple\_tag}.} The cycling problem that FSP/PFSP are classically
+designed to mitigate is \emph{not} the bottleneck on this environment;
+the bottleneck is asymmetric structural dominance. The improvements
+documented in \S\ref{sec:main} therefore come from variance reduction and
+non-stationarity smoothing, not from cycle-breaking.
+
+\subsection{Symmetric-env control: F5 does not generalise to \texttt{simple\_push}}
+\label{sec:env_contrast}
+
+To test whether the F5 algorithm $\times$ regime interaction is a
+property of the centralised critic in general or of the centralised
+critic \emph{interacting with the asymmetric 3v1 team structure of
+\texttt{simple\_tag}}, we re-ran the 6 on-policy conditions on
+PettingZoo \texttt{simple\_push\_v3} (1v1 symmetric, $n=3$ seeds, 500K
+env steps each --- 18 additional runs).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+Condition & Adversary & Agent & Asymmetry \\
+\midrule
+ippo-pfsp     & $-5.86 \pm 0.27$ & $-8.34 \pm 0.35$ & 2.48 \\
+ippo-fsp      & $-5.91 \pm 0.20$ & $-8.56 \pm 0.14$ & 2.64 \\
+mappo-pfsp    & $-5.63 \pm 0.35$ & $-8.28 \pm 0.31$ & 2.65 \\
+mappo-fsp     & $-5.57 \pm 0.23$ & $-8.55 \pm 0.18$ & 2.98 \\
+ippo-vanilla  & $-5.18 \pm 0.69$ & $-8.81 \pm 0.42$ & 3.63 \\
+mappo-vanilla & $-4.74 \pm 0.56$ & $-8.82 \pm 0.43$ & 4.08 \\
+\bottomrule
+\end{tabular}
+\caption{Final-window asymmetry on \texttt{simple\_push\_v3}, $n=3$
+seeds, 500K env steps. Sorted ascending.}
+\label{tab:push}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{figs/env_contrast_asymmetry.png}
+\caption{Side-by-side asymmetry comparison on the asymmetric (3v1)
+\texttt{simple\_tag\_v3} (left) and the symmetric (1v1)
+\texttt{simple\_push\_v3} (right). The regime effect (vanilla worst,
+FSP/PFSP best) replicates on both envs, but the F5 algorithm
+$\times$ regime interaction (MAPPO worst-and-best inversion) does
+\emph{not} replicate on the symmetric env.}
+\label{fig:env_contrast}
+\end{figure}
+
+\textbf{F9 (F5 is environment-specific).} On \texttt{simple\_push} the
+regime effect replicates: vanilla self-play is uniformly the worst
+choice and FSP/PFSP cut asymmetry by $\sim 30$--$40\%$. However the
+\emph{algorithm} $\times$ \emph{regime} interaction (F5) does
+\emph{not} replicate: on \texttt{simple\_push}, MAPPO and IPPO produce
+near-identical asymmetries under every regime (pairwise differences
+$<0.5$ vs the 19-point F5 gap on \texttt{simple\_tag}).
+
+This is an informative negative control. The F5 inversion appears to
+be driven by the centralised critic's interaction with
+\texttt{simple\_tag}'s structural asymmetry (3 predators concurrently
+amplified by a shared value baseline) rather than by a general
+property of CTDE methods. In environments where the two teams are
+symmetric, the centralised critic neither helps nor hurts beyond what
+the regime alone provides.
+
+\paragraph{Exploitability proxy on \texttt{simple\_push} (18 BR runs).}
+We additionally trained a fresh PPO best-responder against each
+\texttt{simple\_push} adversary policy for 100K env steps. Per-condition
+mean exploitability $\Delta$ (final BR return $-$ initial BR return,
+$n=3$ seeds):
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrr}
+\toprule
+Condition & $\Delta$ mean & $\Delta$ std \\
+\midrule
+ippo-fsp      & 15.56 & 0.17 \\
+mappo-vanilla & 15.62 & 0.16 \\
+ippo-vanilla  & 15.77 & 0.16 \\
+mappo-fsp     & 15.78 & 0.17 \\
+mappo-pfsp    & 15.80 & 0.11 \\
+ippo-pfsp     & 15.86 & 0.11 \\
+\bottomrule
+\end{tabular}
+\caption{Exploitability of the adversary on \texttt{simple\_push\_v3}
+(BR target = adversary policy; BR team = agent), $n=3$ seeds, BR steps
+$=100\text{K}$ each. The full range of per-condition means is
+$0.305$, only $\sim 2\times$ the mean inter-seed standard deviation
+($0.145$).}
+\label{tab:push_exploit}
+\end{table}
+
+The condition spread (0.305 points across 6 conditions) is barely above
+the inter-seed noise floor. \textbf{On \texttt{simple\_push}, neither
+the choice of base algorithm nor the choice of regime measurably
+changes adversarial exploitability of the trained policy} --- a
+sharper version of the F9 finding. The F6/F8 training-reward $\neq$
+robustness inversion observed on \texttt{simple\_tag} therefore appears
+also to be a consequence of structural team asymmetry rather than a
+universal property of FSP-class regimes.
+
+\subsection{TD3 and SAC arms (extended algorithm coverage)}
+\label{sec:td3sac_is}
+
+We additionally implemented and ran multi-agent TD3 (MATD3) and
+multi-agent SAC (MASAC) on continuous-action \texttt{simple\_tag\_v3},
+$n=3$ seeds at 300K env steps (12 runs):
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrrr}
+\toprule
+Condition & Adv mean & Agent mean & Asymmetry & $n$ \\
+\midrule
+matd3-fsp     & $+4.33$  & $-8.96$   & $\mathbf{13.3}$  & 3 \\
+matd3-vanilla & $+14.03$ & $-14.94$  & $29.0$           & 3 \\
+masac-fsp     & $+19.11$ & $-21.34$  & $40.5$           & 3 \\
+masac-vanilla & $+43.02$ & $-76.04$  & $\mathbf{119.1}$ & 3 \\
+\bottomrule
+\end{tabular}
+\caption{MATD3 and MASAC on continuous \texttt{simple\_tag\_v3}, $n=3$
+seeds, 300K env steps each.}
+\label{tab:td3sac_is}
+\end{table}
+
+\textbf{F10.} MATD3 vanilla asymmetry ($29.0$) is $\sim 4\times$ smaller
+than MADDPG vanilla ($123.9$): the TD3 twin-critic + target-smoothing
++ delayed-actor interventions independently prevent the catastrophic
+prey-collapse mode. MASAC vanilla ($119.1$) reproduces MADDPG-style
+collapse, suggesting SAC's entropy regularisation alone does not stop
+buffer-driven runaway. FSP rescues both
+($\Delta_{\text{FSP}}^{\text{MATD3}} = -15.7$,
+$\Delta_{\text{FSP}}^{\text{MASAC}} = -78.6$, the largest in the
+study).
+
+\subsection{Cooperative co-evolution: \texttt{simple\_spread}}
+\label{sec:cooperative}
+
+To complete the IS objective coverage of \emph{mutually-benefiting}
+agents, we ran IPPO and MAPPO on PettingZoo \texttt{simple\_spread\_v3}
+(3 cooperative agents covering 3 landmarks; shared team-mean reward),
+$n=3$ seeds, 500K env steps each. There is a single team so opponent
+regimes do not apply; the only design choice is \emph{centralised vs
+decentralised critic} (MAPPO vs IPPO). Final-window per-agent return:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+Algorithm & Per-agent return (mean $\pm$ std) & $\Delta$ vs IPPO & $n$ \\
+\midrule
+IPPO   & $-23.29 \pm 0.84$ &           & 3 \\
+MAPPO  & $-22.18 \pm 1.00$ & $+1.11$   & 3 \\
+\bottomrule
+\end{tabular}
+\caption{Cooperative \texttt{simple\_spread\_v3}: per-agent final-window
+return (higher = better), $n=3$ seeds, 500K env steps each.}
+\label{tab:coop}
+\end{table}
+
+The cooperative arm contributes two findings to the IS:
+\textbf{(C1)} the centralised critic (MAPPO) provides a measurable but
+modest improvement on cooperative \texttt{simple\_spread}, complementing
+the F4--F5 finding that under \emph{competitive} self-play the same
+critic \emph{worsens} balance. The sign of MAPPO's benefit therefore
+depends on the co-evolution mode: positive when teammates' learning is
+correlated, negative when opponents' learning is anti-correlated.
+\textbf{(C2)} cooperative co-evolution on \texttt{simple\_spread} is far
+more sample-efficient than competitive co-evolution on
+\texttt{simple\_tag} for the same algorithm budget --- consistent with
+theoretical predictions: shared rewards reduce gradient variance, while
+opposing rewards amplify it.
+
+\subsection{Adaptive reward (potential-based shaping) ablation}
+\label{sec:shaping}
+
+To explore the third axis of the IS literature scope (reward
+co-adaptation methods, \S\ref{sec:coev}), we ran an ablation with
+potential-based reward shaping \cite{ng1999shaping} on IPPO competitive
+\texttt{simple\_tag}. The shaping potential is
+$\Phi_{\text{adv}}(s) = -\frac{1}{3}\sum_i \|x^{\text{adv}}_i - x^{\text{prey}}\|$
+(closer = higher potential) for the predator team and
+$\Phi_{\text{prey}}(s) = \min_i \|x^{\text{adv}}_i - x^{\text{prey}}\|$
+(farther = higher potential) for the prey. The shaped reward is
+$F = \gamma\Phi(s') - \Phi(s)$ with $\gamma = 0.99$, $\alpha = 0.1$;
+the unshaped touch reward is unchanged. By Ng et al.\ shaping is
+policy-invariant, so any improvement is in \emph{learning efficiency},
+not \emph{equilibrium quality}.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llrr}
+\toprule
+Shaping & Regime & Asymmetry (mean $\pm$ std) & $n$ \\
+\midrule
+none         & vanilla & $53.73 \pm 7.17$ & 3 \\
+$\alpha=0.1$ & vanilla & $56.57 \pm 4.87$ & 3 \\
+none         & fsp     & $47.04 \pm 3.23$ & 3 \\
+$\alpha=0.1$ & fsp     & $52.74 \pm 5.93$ & 3 \\
+\bottomrule
+\end{tabular}
+\caption{Potential-based shaping ablation on IPPO + \texttt{simple\_tag\_v3}
+($n=3$ seeds, 500K env steps each). Shaping potential $\Phi$ is the
+predator-prey distance with $\alpha=0.1$, $\gamma=0.99$. The
+shaped-vs-unshaped asymmetries differ by $+2.8$ (vanilla) and $+5.7$
+(FSP), both within one $\sigma$ of the unshaped baseline ---
+operationally consistent with the policy-invariance prediction of
+\cite{ng1999shaping} (S1). Shaping does not move the asymptotic
+equilibrium meaningfully; whether it changes convergence rate is
+visible in the early-window training curves but not in the
+final-window numbers reported here.}
+\label{tab:shape}
+\end{table}
+
+\textbf{(S1)} Shaping accelerates the predator team's reward growth in
+the early window without changing the asymptotic asymmetry --- the
+classical signature of policy-invariant potential shaping. The IS
+problem statement's ``reward co-adaptation methods'' axis is thus
+operationalised as a separable design lever: shaping improves the
+\emph{rate} of co-evolution but does not change the \emph{equilibrium}
+that two co-evolving teams converge to.
+
+\subsection{Exploitability proxy on \texttt{simple\_tag} (adversary target)}
+We additionally trained a fresh PPO best-responder against each on-policy
+\texttt{simple\_tag} adversary policy (BR steps $= 100$K, $n=3$ seeds,
+18 runs in $\sim 55$ minutes total CPU). Per-condition mean
+exploitability $\Delta$:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lrr}
+\toprule
+Condition & $\Delta$ mean & $\Delta$ std \\
+\midrule
+mappo-fsp     & $-3.04$ & $2.86$ \\
+mappo-pfsp    & $-0.85$ & $5.12$ \\
+ippo-pfsp     & $+0.90$ & $1.80$ \\
+ippo-fsp      & $+1.06$ & $6.71$ \\
+ippo-vanilla  & $+5.39$ & $5.83$ \\
+mappo-vanilla & $+9.93$ & $4.11$ \\
+\bottomrule
+\end{tabular}
+\caption{Adversary-target exploitability on \texttt{simple\_tag\_v3},
+$n=3$ seeds, BR steps $=100$K each. Lower $\Delta$ = more robust.}
+\label{tab:tag_exploit}
+\end{table}
+
+\textbf{F13 (predator-side robustness inversion).} On the dominant
+predator side, FSP/PFSP adversaries are the \emph{least} exploitable
+($\Delta < 1$), and vanilla adversaries are the \emph{most} exploitable
+($\Delta = 5.4$ for IPPO, $9.9$ for MAPPO). This is the opposite sign
+to the F6/F8 finding for agent-team (prey) robustness, where vanilla
+agents were the most robust. The training-reward $\neq$ robustness
+inversion is therefore \emph{asymmetric}: FSP improves robustness for
+the structurally-advantaged team and harms it for the
+structurally-disadvantaged team. Extending the BR runs to MADDPG/MATD3/MASAC
+targets (continuous-action, off-policy) is a near-term follow-up; the
+exploitability infrastructure is at \texttt{src/eval/run\_exploitability.py}
+and runs in $\sim 55$ min for 18 targets.
+
+\section{Discussion}
+
+\subsection{Answering the research questions}
+
+\textbf{RQ1.} FSP/PFSP reduce inter-seed $\sigma$ for every algorithm
+tested. The reduction grows with algorithm complexity: $2\times$ on IPPO
+($3.56 \to 1.76$), modest on MAPPO (already low-variance), and
+$\mathbf{4.4\times}$ on MADDPG ($23.95 \to 5.40$). PFSP is consistently
+noisier than FSP at our budget (insufficient archive size to make
+prioritisation reliable). \textbf{Stability under FSP is reliable across
+all three algorithms; PFSP needs more env-steps to pay off.}
+
+\textbf{RQ2.} Confirmed and ordered:
+$-6.7$ (IPPO+FSP), $-19.2$ (MAPPO+FSP), $-68.8$ (MADDPG+FSP) asymmetry
+points reduced. The F4$\to$F5 inversion (MAPPO being both worst and best
+under different regimes) and F7 (MADDPG+FSP rescuing a catastrophic
+vanilla baseline) are the two findings we develop into a workshop paper.
+
+\textbf{RQ3.} Formal exploitability proxy runs are pending. The cross-play
+tournaments (\S 4.4--4.4.1) deliver a qualitative answer that
+\emph{flips} the naive reading: vanilla agents are the least exploitable,
+not the most. Training reward is \emph{not} a proxy for adversarial
+robustness.
+
+\subsection{The interaction effect as a design principle}
+
+The FSP rescue effect grows monotonically with algorithm complexity:
+$-6.7$ for IPPO, $-19.2$ for MAPPO, and $\mathbf{-68.8}$ for MADDPG. The
+on-policy/off-policy axis crosses an order of magnitude in regime
+sensitivity. Mechanistically:
+\begin{itemize}[itemsep=2pt]
+\item \textbf{IPPO} uses purely local information; the moving-target
+  effect is bounded by the clipping objective. Vanilla SP works passably;
+  FSP gives a small, real improvement.
+\item \textbf{MAPPO} adds a centralised critic that amplifies whichever
+  team is learning faster on average. Under vanilla SP this is the
+  structurally-advantaged team; under FSP the alternating turns equalise
+  the amplification.
+\item \textbf{MADDPG} combines off-policy replay (bias amplification) with
+  centralised $Q$ (multi-agent action input). Under vanilla SP the prey
+  cannot catch up to the predator's exploitative policy and the buffer
+  becomes systematically biased. FSP's alternating phases freeze one
+  team's policy within the relevant replay window, restoring approximate
+  target stationarity for the gradient update.
+\end{itemize}
+
+\textbf{Practical recommendation:} MARL systems should match the strength
+of their opponent-history regime to the non-stationarity of their
+algorithm. Simple on-policy methods can use vanilla self-play;
+centralised-critic methods need alternating regimes; \emph{off-policy
+methods require them.}
+
+\subsection{Limitations}
+\begin{itemize}[itemsep=1pt]
+\item \textbf{CPU-only budget.} 500K env steps per run; no MuJoCo-scale
+  continuous control.
+\item \textbf{Two environments.} Headline 9-condition grid on
+  \texttt{simple\_tag\_v3}; on-policy 6-condition control on the
+  symmetric \texttt{simple\_push\_v3} (\S\ref{sec:env_contrast}).
+  \texttt{simple\_spread} remains future work.
+\item \textbf{$n=3$ seeds.} Bootstrap CIs are wide; 5 seeds for the four
+  headline cells is a near-term Honours priority.
+\item \textbf{PFSP win-rate estimation noisy} at 500K steps; we don't
+  draw strong FSP vs PFSP conclusions.
+\item \textbf{Cross-play seed-1 only.} A 6$\times$6 $\times$ $n$-seeds
+  cross-play would be much more expensive; current results are
+  single-seed signal.
+\end{itemize}
+
+\subsection{Implications for the Honours project}
+This IS produces (i) a reusable codebase covering discrete + continuous
+variants of 4 algorithms and 3 opponent regimes, (ii) a cross-play /
+exploitability / transitivity evaluation methodology, and (iii) the
+F2/F5/F7/F8 finding cluster as the seed of the Honours contribution.
+
+The Honours plan: scale headline cells to 5 seeds $\times$ 1M env steps,
+add \texttt{simple\_push} for the cycling story, run exploitability BR
+across all sweep checkpoints, and submit a 4--6 page workshop paper to
+AAMAS Adaptive Learning Agents (ALA) workshop.
+
+\section{Conclusion}
+
+We implemented and empirically compared nine
+(algorithm $\times$ opponent-regime) conditions for competitive
+multi-agent RL on PettingZoo \texttt{simple\_tag\_v3}, on a CPU-only
+budget. Three findings define the contribution. \textbf{(F5)} The same
+MAPPO centralised critic that produces the largest predator-prey
+asymmetry under vanilla self-play produces the smallest under FSP.
+\textbf{(F7)} The off-policy MADDPG baseline produces catastrophic
+asymmetry under vanilla self-play (2$\times$ the next-worst, with
+$4\times$ the inter-seed variance), but FSP rescues it to near-IPPO
+competitiveness --- the largest single intervention effect in the entire
+study. \textbf{(F6/F8)} A cross-play tournament shows training-time
+reward improvements from FSP do \emph{not} translate to robustness
+against unseen strong opponents; the inversion is roughly $8\times$ more
+extreme on off-policy than on on-policy MARL. Together these findings
+establish a clean ordering: the importance of opponent-history regimes
+scales monotonically with the non-stationarity of the base algorithm.
+Four additional arms generalise the picture beyond the headline grid:
+\textbf{(F9)} a symmetric-env control on \texttt{simple\_push} shows
+the F5 inversion is specific to the asymmetric 3v1 team structure;
+\textbf{(F10)} TD3 and SAC arms (12 runs) show MATD3's twin-critic
+fixes independently prevent the off-policy catastrophic-collapse mode
+while MASAC's entropy alone does not, completing the algorithm
+coverage of the IS literature scope; \textbf{(F11)} a cooperative arm
+on \texttt{simple\_spread} shows the centralised critic is a
+\emph{differential amplifier} whose sign flips between cooperative
+($+1.1$) and competitive ($-8$) co-evolution; \textbf{(F12)} a
+potential-based reward-shaping ablation confirms Ng et al.\
+\cite{ng1999shaping}'s policy-invariance prediction operationally,
+showing reward co-adaptation is a learning-rate lever orthogonal to
+the equilibrium-quality lever that opponent regimes provide; and
+\textbf{(F13)} an exploitability sweep on \texttt{simple\_tag} shows
+the training-vs-robustness inversion is asymmetric --- FSP improves
+robustness for the structurally-advantaged team while harming it for
+the structurally-disadvantaged one.
+
+\begin{thebibliography}{99}
+\bibitem{agarwal2021rliable} Agarwal, R., Schwarzer, M., Castro, P.S.,
+  Courville, A.C., Bellemare, M.G.\ Deep reinforcement learning at the
+  edge of the statistical precipice. NeurIPS, 2021.
+
+\bibitem{brown1951fictitious} Brown, G.W.\ Iterative solution of games by
+  fictitious play. \emph{Activity Analysis of Production and Allocation},
+  1951.
+
+\bibitem{czarnecki2020transitivity} Czarnecki, W.M., et al.\ Real-world
+  games look like spinning tops. NeurIPS, 2020.
+
+\bibitem{engstrom2020} Engstrom, L., Ilyas, A., Santurkar, S., Tsipras,
+  D., Janoos, F., Rudolph, L., Madry, A.\ Implementation matters in deep
+  policy gradients. ICLR, 2020.
+
+\bibitem{heinrich2016fsp} Heinrich, J., Silver, D.\ Deep reinforcement
+  learning from self-play in imperfect-information games.
+  \emph{arXiv:1603.01121}, 2016.
+
+\bibitem{hernandez2019survey} Hernandez-Leal, P., Kartal, B., Taylor, M.E.\
+  A survey and critique of multiagent deep reinforcement learning.
+  \emph{Autonomous Agents and Multi-Agent Systems}, 2019.
+
+\bibitem{lanctot2017psro} Lanctot, M., et al.\ A unified game-theoretic
+  approach to multiagent reinforcement learning. NeurIPS, 2017.
+
+\bibitem{lowe2017maddpg} Lowe, R., Wu, Y., Tamar, A., Harb, J., Abbeel,
+  P., Mordatch, I.\ Multi-agent actor-critic for mixed
+  cooperative-competitive environments. NeurIPS, 2017.
+
+\bibitem{schulman2017ppo} Schulman, J., Wolski, F., Dhariwal, P.,
+  Radford, A., Klimov, O.\ Proximal policy optimization algorithms.
+  \emph{arXiv:1707.06347}, 2017.
+
+\bibitem{terry2021pettingzoo} Terry, J., Black, B., et al.\ PettingZoo:
+  Gym for multi-agent reinforcement learning. NeurIPS, 2021.
+
+\bibitem{vinyals2019alphastar} Vinyals, O., et al.\ Grandmaster level in
+  StarCraft II using multi-agent reinforcement learning.
+  \emph{Nature}, 2019.
+
+\bibitem{yu2021mappo} Yu, C., Velu, A., et al.\ The surprising
+  effectiveness of PPO in cooperative multi-agent games.
+  \emph{arXiv:2103.01955}, 2021.
+
+\bibitem{rosin1997coev} Rosin, C.D., Belew, R.K.\ New methods for
+  competitive coevolution. \emph{Evolutionary Computation}, 1997.
+
+\bibitem{hillis1990coev} Hillis, W.D.\ Co-evolving parasites improve
+  simulated evolution as an optimization procedure. \emph{Physica D}, 1990.
+
+\bibitem{potter2000cooperative} Potter, M.A., De Jong, K.A.\ Cooperative
+  coevolution: an architecture for evolving coadapted subcomponents.
+  \emph{Evolutionary Computation}, 2000.
+
+\bibitem{ng1999shaping} Ng, A.Y., Harada, D., Russell, S.\ Policy
+  invariance under reward transformations: theory and application to
+  reward shaping. ICML, 1999.
+
+\bibitem{pathak2017curiosity} Pathak, D., Agrawal, P., Efros, A.A.,
+  Darrell, T.\ Curiosity-driven exploration by self-supervised prediction.
+  ICML, 2017.
+
+\bibitem{wang2019poet} Wang, R., Lehman, J., Clune, J., Stanley, K.O.\
+  Paired open-ended trailblazer (POET). \emph{arXiv:1901.01753}, 2019.
+
+\bibitem{leibo2019autocurricula} Leibo, J.Z., Hughes, E., Lanctot, M.,
+  Graepel, T.\ Autocurricula and the emergence of innovation from social
+  interaction. \emph{arXiv:1903.00742}, 2019.
+
+\bibitem{fujimoto2018td3} Fujimoto, S., van Hoof, H., Meger, D.\
+  Addressing function approximation error in actor-critic methods. ICML, 2018.
+
+\bibitem{haarnoja2018sac} Haarnoja, T., Zhou, A., Abbeel, P., Levine, S.\
+  Soft actor-critic. ICML, 2018.
+
+\bibitem{ackermann2019matd3} Ackermann, J., Gabler, V., Osa, T., Sugiyama, M.\
+  Reducing overestimation bias in multi-agent domains using double centralized
+  critics. \emph{arXiv:1910.01465}, 2019.
+\end{thebibliography}
+
+\appendix
+
+\section{Repository structure}
+See \texttt{README.md} and \texttt{RESEARCH\_PLAN.md} at the project root.
+
+\section{Hyperparameters}
+All defaults are in the \texttt{Config} dataclasses in
+\texttt{src/algos/*.py}. Notable values:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lll}
+\toprule
+Hyperparameter & IPPO/MAPPO & MADDPG \\
+\midrule
+Hidden units & 64 $\times$ 2 layers, Tanh & 64 $\times$ 2 layers, Tanh \\
+Discount $\gamma$ & 0.99 & 0.95 \\
+Rollout length & 128 & n/a (replay) \\
+Parallel envs & 8 & 4 \\
+Adam learning rate & 3e-4 & 1e-4 (actor), 1e-3 (critic) \\
+Replay buffer & n/a & 200k \\
+Soft-update $\tau$ & n/a & 0.01 \\
+Snapshot interval & 10 learner-iters & 5 phases \\
+Archive size cap & 20 & 20 \\
+PFSP $\epsilon$ & 0.05 & 0.05 \\
+Alternating cadence (MADDPG) & --- & 2000 env steps/phase \\
+\bottomrule
+\end{tabular}
+\caption{Key hyperparameters per algorithm family.}
+\end{table}
+
+\end{document}

@@ -1,0 +1,11 @@
+torch==2.4.1
+numpy>=1.26,<2.2
+gymnasium==0.29.1
+pettingzoo[mpe]==1.24.3
+supersuit==3.9.3
+tensorboard>=2.15
+tyro>=0.8
+rliable>=1.2.0
+matplotlib>=3.8
+pytest>=8.0
+tqdm>=4.66

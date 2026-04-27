@@ -1,0 +1,12 @@
+Project Title
+
+Co-Evolution with Reinforcement Learning
+
+Project Description  
+This independent study focuses on understanding and implementing co-evolutionary reinforcement learning, where multiple agents learn and adapt together instead of learning in isolation. Unlike traditional single-agent reinforcement learning, co-evolution involves agents whose learning processes influence one another, either through cooperation or competition.
+ 
+Initial Objectives
+1  	Study the concept of co-evolution, including mutually benefiting and competing agents.
+2  	Understand how co-evolution differs from standard single-agent reinforcement learning.
+3  	Read research literature on algorithms for co-evolution, including self-play, multi-agent reinforcement learning, and reward co-adaptation methods.
+4  	Design and implement co-evolutionary reinforcement learning systems in which agents simultaneously adapt their policies, with objectives involving reward maximization and, where appropriate, reward minimization for opposing agents.

@@ -1,0 +1,32 @@
+[
+  {
+    "env": "simple_tag_v3",
+    "metric": "charts/adversary/episodic_return",
+    "labels": [
+      "ippo-fsp",
+      "ippo-pfsp",
+      "ippo-vanilla",
+      "maddpg_cont-fsp",
+      "maddpg_cont-pfsp",
+      "maddpg_cont-vanilla",
+      "mappo-fsp",
+      "mappo-pfsp",
+      "mappo-vanilla"
+    ]
+  },
+  {
+    "env": "simple_tag_v3",
+    "metric": "charts/agent/episodic_return",
+    "labels": [
+      "ippo-fsp",
+      "ippo-pfsp",
+      "ippo-vanilla",
+      "maddpg_cont-fsp",
+      "maddpg_cont-pfsp",
+      "maddpg_cont-vanilla",
+      "mappo-fsp",
+      "mappo-pfsp",
+      "mappo-vanilla"
+    ]
+  }
+]
