@@ -536,7 +536,7 @@ targeting the AAMAS Adaptive Learning Agents workshop.
 
 ## Appendix A — Repository structure
 
-See `README.md` and `RESEARCH_PLAN.md` at the repo root.
+See `README.md` at the repo root.
 
 ## Appendix B — Hyperparameters
 
