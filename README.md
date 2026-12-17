@@ -12,6 +12,10 @@ It does. Training against past opponents helped every algorithm tested, but it h
 
 Predators chase prey in PettingZoo's `simple_tag_v3`. The table shows the gap between predator and prey returns at the end of training. **Lower means a more even match.**
 
+<p align="center">
+  <img src="reports/asymmetry_summary.png" width="720" alt="Bar chart of the predator-prey gap for IPPO, MAPPO and MADDPG with each opponent regime">
+</p>
+
 | Algorithm | Latest opponent only | Past opponents, sampled evenly (FSP) | Past opponents, harder ones more often (PFSP) |
 |---|---|---|---|
 | IPPO | 53.7 | 47.0 | 46.5 |
